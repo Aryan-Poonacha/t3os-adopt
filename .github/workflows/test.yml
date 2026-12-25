@@ -1,0 +1,27 @@
+name: test
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  adopt:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-26.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - run: python3 tests/test_files.py
+      - name: A machine with a past
+        run: bash tests/machine.sh
+      - uses: actions/upload-artifact@v5
+        if: always()
+        with:
+          name: screen-${{ matrix.os }}
+          path: ~/.cache/t3os/adopt-check.png
+          if-no-files-found: ignore

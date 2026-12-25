@@ -1,0 +1,606 @@
+#!/usr/bin/env python3
+"""Turn a running Ubuntu agent machine into a t3os machine, in place. Nothing is erased.
+
+  t3os-adopt plan     what would change and what stays, with reasons. Changes nothing
+  t3os-adopt apply    install, then check
+  t3os-adopt check    t3os works, and everything that ran before still runs
+  t3os-adopt undo     remove what it installed
+
+Run it as your normal user. It uses sudo. Python standard library only.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import contextlib
+import hashlib
+import json
+import os
+import re
+import secrets
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import urllib.request
+from pathlib import Path
+
+# The t3os release that this tool was tested with. The edits below match its files exactly.
+VERSION = "0.0.4"
+RELEASE = (f"https://github.com/pingdotgg/t3os/releases/download/v{VERSION}/t3os.tar.gz",
+           "406905cae9e15f3673722ec57b18cadcb776491c4b72a0608a6750a1f96430d9")
+# Ubuntu 24.04's own TigerVNC 1.13 has no -rendernode, so the t3os screens do not start with it.
+VNC = "https://downloads.sourceforge.net/project/tigervnc/stable/1.16.2/ubuntu-24.04LTS/amd64/"
+VNC_DEBS = [(VNC + "tigervncserver_1.16.2-1ubuntu1_amd64.deb",
+             "55048dedc7707b9a242740711569b3ab96178f968437d29d4f86bbad7cce6162"),
+            (VNC + "xtigervncviewer_1.16.2-1ubuntu1_amd64.deb",
+             "07cd9b5ee4eb8e3bda8134ac1abd9345ff7b19209b738d5db1af98949d3e1e6f")]
+
+STATE = Path("/var/lib/t3os-adopt")
+SYSCTL = "/etc/sysctl.d/90-t3os.conf"
+HISTORY = Path("/var/lib/t3os/history.jsonl")
+MCP = "/usr/local/lib/t3os/desktop_mcp.py"
+USER_UNITS = ["t3os-display.service", "t3os-wm.service", "t3os-panel.service", "t3os-spaced.service"]
+
+# What it adds, and the files of stick/root for it. A name that ends in / is a folder.
+PARTS = {
+    "a private screen for each agent, and tools to see and use it": [
+        *(f"etc/systemd/user/{unit}" for unit in USER_UNITS), "etc/systemd/user/t3os-space-.slice.d/90-limit.conf",
+        "etc/xdg/t3os/", "etc/tmpfiles.d/t3os-spaces.conf", "usr/local/bin/t3os-space",
+        "usr/local/lib/t3os/panel", "usr/local/lib/t3os/desktop_mcp.py", "usr/local/share/t3os/",
+        "usr/local/share/fonts/t3os/", "usr/local/share/themes/t3os/",
+        "usr/local/share/applications/t3os-chrome.desktop", "usr/local/lib/t3os/packages.sh",
+        "usr/local/sbin/t3os-desktop-setup"],
+    "facts about this machine for every Claude Code and Codex session, and a shell hook for their screens": [
+        "etc/t3os/AGENTS.md", "etc/claude-code/managed-settings.json", "usr/local/lib/t3os/agent-shell.sh"],
+    "working browser sandboxes, more file watchers, a restart after a kernel panic": ["etc/sysctl.d/90-t3os.conf"],
+    "t3os info, guide, update and doctor": [
+        "usr/local/bin/t3os", "usr/local/lib/t3os/release", "etc/update-motd.d/01-t3os"],
+}
+
+KEEPS = [
+    ("disks and /home", "the t3os installer erases the disk. This tool never touches partitions"),
+    ("Ubuntu release and kernel", "t3os takes Linux 7.3 from another Ubuntu release, and NVIDIA has no driver for it"),
+    ("network, hostname, clock", "yours work already. A mistake here locks you out"),
+    ("SSH", "clients trust the host keys that you have"),
+    ("snap apps", "the installer removes them"),
+    ("CPU speed, battery and sleep", "t3os expects a mini PC that is always plugged in"),
+    ("hardware watchdog, restart on a kernel oops", "on a machine with other work, a false alarm is a restart loop"),
+    ("firewall", "its rules close every port but SSH to the internet. `t3os guide firewall` says how to add them"),
+    ("T3 Code, Claude Code, Codex and their updates", "you have them, with your logins and threads"),
+    ("desktop theme", "t3os makes every app dark"),
+]
+
+
+ONLY_ME = """# Without this, every account on the machine can use the screen.
+ExecStartPre=/bin/sh -c 'xhost +si:localuser:%u && xhost -local:'
+"""
+
+
+def edits(ubuntu: str, folder: str) -> dict[str, list[tuple[str, str]]]:
+    """Changes to t3os files that a machine with a past needs. Each old text must occur once."""
+    node = ("for n in /sys/class/drm/renderD*; do [ \"$(cat $$n/device/vendor)\" = 0x10de ] || "
+            "{ echo /dev/dri/$${n##*/}; break; }; done")
+    return {
+        # NVIDIA's driver cannot serve Xvnc, and it is often the first card. Then all is slow.
+        "etc/systemd/user/t3os-display.service": [
+            ("gpu=$(ls /dev/dri/renderD* 2>/dev/null | head -n 1);", f"gpu=$({node} 2>/dev/null);"),
+            ("# localhost:5999 only. `tailscale serve` shares it on the tailnet.", "# localhost:5999 only.")],
+        # One password of 8 characters opens every screen, so do not publish them on the tailnet.
+        "usr/local/bin/t3os-space": [
+            ('        gpu = sorted(glob.glob("/dev/dri/renderD*"))[:1]\n',
+             '        gpu = [f"/dev/dri/{os.path.basename(node)}" for node in sorted(glob.glob("/sys/class/drm/renderD*"))\n'
+             '               if open(f"{node}/device/vendor").read().strip() != "0x10de"][:1]\n'),
+            ('        subprocess.run(["tailscale", "serve", "--bg", "--tcp", str(port(n)), f"tcp://localhost:{port(n)}"],\n'
+             "                       capture_output=True)\n", ""),
+            ('        subprocess.run(["tailscale", "serve", f"--tcp={port(n)}", "off"], capture_output=True)\n', ""),
+            ("        threading.Thread(target=keep_awake, args=(port(n),), daemon=True).start()\n",
+             "        # Without this, every account on the machine can use the screen.\n"
+             "        for rule in (f\"+si:localuser:{pwd.getpwuid(os.getuid()).pw_name}\", \"-local:\"):\n"
+             "            subprocess.run([\"xhost\", rule], env={**os.environ, \"DISPLAY\": display(n)}, check=True, capture_output=True)\n"
+             "        threading.Thread(target=keep_awake, args=(port(n),), daemon=True).start()\n"),
+            ("import os\nimport re\n", "import os\nimport pwd\nimport re\n"),
+            ("MAX = 40\n", f"MAX = {max(2, memory() // 3)}\n")],
+        "etc/systemd/user/t3os-wm.service": [
+            ("ExecStart=/usr/bin/openbox", ONLY_ME + "ExecStart=/usr/bin/openbox")],
+        MCP[1:]: [
+            ("To watch: vnc://{host}:{s['port']} \"\n"
+             "                f\"on the tailnet (without one, SSH tunnel to port {s['port']}), or t3os on the \"\n"
+             "                f\"main screen. ",
+             "To watch: ssh -L {s['port']}:localhost:{s['port']} {host}, \"\n"
+             "                f\"then open vnc://localhost:{s['port']}. "),
+            ('"--no-first-run", "--no-default-browser-check"]', '"--no-first-run", "--no-default-browser-check", "--start-maximized",\n          '
+             # The profile is new, so it has only extensions from a policy. They open their welcome pages.
+             '"--disable-extensions"]')],
+        # ImageMagick 6 has no `magick`. `convert` is the same program here, in 6 and 7.
+        "usr/local/lib/t3os/panel": [('    magick "$conf', '    convert "$conf'), ('  magick "$art', '  convert "$art')],
+        # An agent that was started from your desktop has its DISPLAY. Once the agent has a
+        # private screen, its apps must open there and not in front of you.
+        "usr/local/lib/t3os/agent-shell.sh": [
+            ("  if [[ -z ${DISPLAY:-} && -r", "  if [[ ( -z ${DISPLAY:-} || $DISPLAY =~ ^:[0-9](\\.0)?$ ) && -r")],
+        # Every session on this machine would ask about updates. `t3os info` tells you.
+        "etc/claude-code/managed-settings.json": [
+            (""",
+          {
+            "type": "command",
+            "command": "/usr/local/bin/t3os update --notice",
+            "timeout": 10
+          }""", "")],
+        "etc/sysctl.d/90-t3os.conf": [
+            ("# Reboot 10 s after a kernel panic or oops instead of hanging.", "# Reboot 10 s after a kernel panic instead of hanging."),
+            ("kernel.panic_on_oops = 1\n", "")],
+        # Only add packages. Do not upgrade yours, and do not add a second Rust.
+        "usr/local/sbin/t3os-desktop-setup": [
+            ("apt=(apt-get -y ", "apt=(apt-get -y --no-upgrade --no-remove "),
+            ('command -v cargo >/dev/null || "${apt[@]}" install "${rust_packages[@]}"\n', "")],
+        "etc/systemd/user/t3os-space-.slice.d/90-limit.conf": [("MemoryMax=6G", f"MemoryMax={6 if memory() > 24 else 3}G")],
+        "usr/local/lib/t3os/packages.sh": [] if ubuntu == "26.04" else [
+            ("tigervnc-standalone-server tigervnc-tools tigervnc-viewer ", "")],
+        "etc/t3os/AGENTS.md": [
+            ("# This box runs t3os\n", "# This box runs t3os\n\n- It ran Ubuntu before, and t3os was added in place. "
+             "If your user's own instructions differ from these notes, follow your user's.\n"),
+            ("- Ubuntu 26.04. ", f"- Ubuntu {ubuntu}. "),
+            ("- Browser and Electron", "- Use `xvfb-run -a`. Without `-a` it wants `:99`, which is in use.\n- Browser and Electron"),
+            ("The VNC password is in `~/.config/t3os/vnc-password` on the computer that they used for the setup.",
+             "The VNC password is in `~/.config/t3os/vnc-password` on this box."),
+            ("- Use `~/Code` for repos and `~/.cache`", f"- Use `{folder}` for repos and `~/.cache`"),
+            ("`/tmp` is on the root disk, which is small on most boxes.", "Clean up what you put in `/tmp`."),
+            ("- A port that you open is reachable from the local network and the tailnet, not from the internet. To open it to the "
+             "internet, ask your user first, add it to `public_tcp` in `/etc/t3os/firewall.nft`, and run `sudo systemctl reload "
+             "t3os-firewall`.\n", "- Listen on 127.0.0.1. The firewall of t3os is not on this box, so a port on all addresses is "
+             "open to every network that the box is in.\n")],
+    }
+
+
+class Stop(Exception):
+    pass
+
+
+def run(*args: str, check: bool = True, **more) -> subprocess.CompletedProcess:
+    done = subprocess.run(args, capture_output=True, text=True, **more)
+    if check and done.returncode:
+        raise Stop(f"{' '.join(args)[:200]}\n{(done.stderr or done.stdout).strip()[-1500:]}")
+    return done
+
+
+def out(*args: str) -> str:
+    return run(*args, check=False).stdout.strip()
+
+
+def sudo(*args: str, **more) -> subprocess.CompletedProcess:
+    return run("sudo", *args, **more)
+
+
+def say(text: str = "") -> None:
+    print(text, flush=True)
+
+
+def memory() -> int:
+    """GB of RAM."""
+    return round(int(re.search(r"MemTotal:\s+(\d+)", Path("/proc/meminfo").read_text())[1]) / 1e6)
+
+
+def download(url: str, digest: str, folder: Path) -> Path:
+    path = folder / url.rsplit("/", 1)[1]
+    with urllib.request.urlopen(url, timeout=60) as reply:
+        path.write_bytes(reply.read())
+    if hashlib.sha256(path.read_bytes()).hexdigest() != digest:
+        raise Stop(f"{url} is not the file that this tool was tested with. Nothing was changed.")
+    return path
+
+
+def release(folder: Path) -> Path:
+    with tarfile.open(download(*RELEASE, folder)) as tar:
+        tar.extractall(folder, filter="data")
+    return folder / "t3os"
+
+
+def files(source: Path, ubuntu: str, repos: str) -> dict[str, tuple[bytes, int]]:
+    """Target path -> (content, mode), with the edits."""
+    root, wanted = source / "stick/root", {}
+    for name in (name for names in PARTS.values() for name in names):
+        found = [p for p in sorted((root / name).rglob("*")) if p.is_file()] if name.endswith("/") else [root / name]
+        for path in found:
+            wanted["/" + str(path.relative_to(root))] = (path.read_bytes(), 0o755 if os.access(path, os.X_OK) else 0o644)
+    wanted["/usr/local/bin/t3os-doctor"] = ((source / "bin/t3os-doctor").read_bytes(), 0o755)
+    guide = [line.split()[1].split("#")[0] for line in (source / "docs/guide.txt").read_text().splitlines()
+             if line.strip() and not line.startswith("#")]
+    for name in {"VERSION", "docs/guide.txt", *guide}:
+        wanted[f"/usr/local/share/t3os/guide/{name}"] = ((source / name).read_bytes(), 0o644)
+    for name, changes in edits(ubuntu, repos).items():
+        data, mode = wanted["/" + name]
+        text = data.decode()
+        for old, new in changes:
+            if text.count(old) != 1:
+                raise Stop(f"{name} of t3os changed, so this edit does not fit: {old[:70]!r}. Nothing was changed.")
+            text = text.replace(old, new)
+        wanted["/" + name] = (text.encode(), mode)
+    data, mode = wanted[SYSCTL]
+    wanted[SYSCTL] = (re.sub(r"^([\w.]+) = (\d+)\n", keep_higher, data.decode(), flags=re.M).encode(), mode)
+    return wanted
+
+
+def keep_higher(line: re.Match) -> str:
+    """Drops a limit if this machine has a higher one."""
+    live = out("sysctl", "-n", line[1])
+    return "" if line[1].startswith(("fs.", "vm.")) and live.isdigit() and int(live) > int(line[2]) else line[0]
+
+
+def digest(path: str) -> str:
+    """Of the content, also through a link. "" if there is no file."""
+    return out("sudo", "sha256sum", path)[:64] if os.path.lexists(path) else ""
+
+
+# What t3os-desktop-setup writes itself.
+GENERATED = ["/etc/xdg/t3os/openbox-rc.xml", "/etc/claude-code/CLAUDE.md", "/etc/codex/managed_config.toml",
+             *(f"/etc/systemd/user/default.target.wants/{unit}" for unit in USER_UNITS)]
+
+
+# ------------------------------------------------------------- this machine
+
+
+def snapshot() -> dict:
+    """What runs and listens now. `check` compares with it."""
+    def units(*args: str) -> list[str]:
+        lines = out("systemctl", *args, "list-units", "--type=service,timer,socket", "--state=active", "--plain", "--no-legend")
+        names = [line.split()[0] for line in lines.splitlines() if line.strip()]
+        keep = out("systemctl", *args, "is-enabled", *names).splitlines() if names else []
+        return sorted(n for n, state in zip(names, keep) if state in ("enabled", "static", "enabled-runtime", "generated"))
+    return {
+        "system": units(), "user": units("--user"),
+        "ports": sorted({line.split()[3] for line in out("ss", "-Hltn").splitlines()
+                         if int(line.split()[3].rsplit(":", 1)[1]) < 32768}),
+        "containers": sorted(out("docker", "ps", "--format", "{{.Names}}").splitlines()) if shutil.which("docker") else [],
+        "tailscale": out("tailscale", "serve", "status", "--json") if shutil.which("tailscale") else "",
+        "doctor": {},
+    }
+
+
+def doctor(path: str) -> dict:
+    try:
+        [box] = json.loads(run("python3", path, "--json", "local", check=False).stdout)
+        return {name: check for name, check in box["checks"].items()}
+    except (ValueError, KeyError):
+        return {}
+
+
+class Machine:
+    def __init__(self, args: argparse.Namespace) -> None:
+        facts = dict(line.split("=", 1) for line in Path("/etc/os-release").read_text().splitlines() if "=" in line)
+        self.ubuntu = facts.get("VERSION_ID", "").strip('"')
+        if facts.get("ID") != "ubuntu" or self.ubuntu not in ("24.04", "26.04") or os.uname().machine != "x86_64":
+            raise Stop("This needs Ubuntu 24.04 or 26.04 on an Intel or AMD processor.")
+        if os.getuid() == 0:
+            raise Stop("Run this as your normal user, not as root.")
+        self.state = json.loads((STATE / "state.json").read_text()) if (STATE / "state.json").exists() else None
+        home = Path.home()
+        self.claude = [Path(p).expanduser() for p in args.claude_home] or [home / ".claude"]
+        self.codex = [Path(p).expanduser().resolve() for p in args.codex_config or ["~/.codex/config.toml"]]
+        self.repos = args.repos
+
+    def conflicts(self, wanted: dict) -> list[str]:
+        """Reasons to stop before anything changes."""
+        ours = self.state["files"] if self.state else {}
+        found = []
+        for path in [*wanted, *GENERATED]:
+            now = digest(path)
+            if path in ours and ours[path] and now and now != ours[path]:
+                found.append(f"{path} was edited after the install. Move the edit away, for example to your own settings file")
+            elif path not in ours and os.path.lexists(path) and (
+                    path in GENERATED or now != hashlib.sha256(wanted[path][0]).hexdigest()):
+                found.append(f"{path} exists already, and it is not from this tool")
+        others = [line.split(":")[0] for line in out("getent", "passwd").splitlines()
+                  if 1000 <= int(line.split(":")[2]) < 60000 and int(line.split(":")[2]) != os.getuid()
+                  and not line.endswith(("nologin", "false"))]
+        if others:
+            found.append(f"other people can sign in here ({', '.join(others)}). t3os is for a machine with one user")
+        if not self.state and (os.path.exists("/tmp/.X11-unix/X99") or ":5999 " in out("ss", "-Hltn")):
+            found.append("display :99 or port 5999 is in use. The main screen of t3os needs both")
+        vnc = [name for name in installed() if name.startswith("tigervnc-")]
+        if self.ubuntu == "24.04" and vnc:
+            found.append(f"{' '.join(vnc)} of Ubuntu 24.04 cannot be next to the newer TigerVNC. Remove it first, if you do not need it")
+        if not shutil.which("claude") and not shutil.which("codex"):
+            found.append("there is no claude and no codex command")
+        return found
+
+
+def installed() -> list[str]:
+    lines = out("dpkg-query", "-W", "-f", "${db:Status-Abbrev}${Package}\n").splitlines()
+    return [line[3:] for line in lines if line.startswith("ii ")]
+
+
+# ------------------------------------------------------------------ commands
+
+
+def plan(machine: Machine, wanted: dict, source: Path) -> bool:
+    say(f"t3os {VERSION} on this Ubuntu {machine.ubuntu} machine, in place. Your files, apps, logins and services stay.\n\nAdds")
+    for part in PARTS:
+        say(f"  {part}")
+    say("\nLeaves as it is")
+    for name, why in KEEPS:
+        say(f"  {name}: {why}")
+    names, vnc = packages(machine, source)
+    say(f"\nPackages: {' '.join(names) or 'none'}")
+    if vnc:
+        say("TigerVNC 1.16.2 from its makers, because the one of Ubuntu 24.04 is too old")
+    if not shutil.which("google-chrome-stable"):
+        say("Google Chrome, with Google's package source")
+    say("Groups for you: render, video, kvm")
+    say("Kernel settings: " + ", ".join(re.findall(r"^[\w.]+ = \d+", wanted[SYSCTL][0].decode(), re.M)))
+    say("Tools for agents in: " + ", ".join(map(str, [*machine.claude, *machine.codex])))
+    say(f"Files: {len(wanted) + len(GENERATED)}\n" + "\n".join(f"  {path}" for path in sorted([*wanted, *GENERATED])))
+    clashes = machine.conflicts(wanted)
+    if clashes:
+        say("\nSTOP. `apply` changes nothing until you solve this:\n" + "\n".join(f"  {clash}" for clash in clashes))
+    return not clashes
+
+
+def save(state: dict) -> None:
+    with tempfile.NamedTemporaryFile("w") as file:
+        json.dump(state, file, indent=1)
+        file.flush()
+        sudo("install", "-D", "-m", "644", file.name, str(STATE / "state.json"))
+
+
+def packages(machine: Machine, source: Path) -> tuple[list[str], bool]:
+    """The missing packages, and if TigerVNC must come from its makers."""
+    script = f'. {source}/stick/root/usr/local/lib/t3os/packages.sh; printf "%s\\n" "${{base_packages[@]}}" "${{screen_packages[@]}}"'
+    have, old = set(installed()), machine.ubuntu == "24.04"
+    # avahi and Go are choices about your network and your toolchain, not needs of t3os.
+    names = [name for name in out("bash", "-c", script).split() if name not in have and
+             name not in ("avahi-daemon", "golang-go") and not (old and name.startswith("tigervnc-"))]
+    return names, old and "tigervncserver" not in have
+
+
+def install(names: list[str], vnc: bool, folder: Path) -> None:
+    if not names and not vnc:
+        return
+    say(f"Packages: {' '.join(names)}{' TigerVNC 1.16.2' if vnc else ''}")
+    debs = [str(download(*deb, folder)) for deb in VNC_DEBS] if vnc else []
+    os.chmod(folder, 0o755)  # apt reads the files as its own user
+    apt = ["env", "DEBIAN_FRONTEND=noninteractive", "NEEDRESTART_MODE=l", "apt-get", "-y", "-o", "DPkg::Lock::Timeout=600"]
+    sudo(*apt, "update", check=False)  # a broken source of yours must not stop this. The install says what is missing
+    sudo(*apt, "--no-upgrade", "--no-remove", "install", *names, *debs)
+
+
+def codex_block(text: str) -> str:
+    return text.rstrip("\n") + ("\n\n" if text.strip() else "") + "[mcp_servers.desktop]\n" \
+        f'default_tools_approval_mode = "approve"\ncommand = "/usr/bin/python3"\nargs = ["{MCP}"]\n'
+
+
+def claude_mcp(home: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess:
+    # Claude Code keeps the default home's servers in ~/.claude.json, so do not set the variable for it.
+    env = {k: v for k, v in os.environ.items() if k != "CLAUDE_CONFIG_DIR"}
+    if home != Path.home() / ".claude":
+        env["CLAUDE_CONFIG_DIR"] = str(home)
+    return run("claude", "mcp", *args, check=check, env=env)
+
+
+def connect(machine: Machine, state: dict) -> None:
+    for home in machine.claude:
+        if home.exists() and shutil.which("claude"):
+            if claude_mcp(home, "get", "desktop", check=False).returncode:
+                claude_mcp(home, "add", "--scope", "user", "desktop", "--", "/usr/bin/python3", MCP)
+                state["claude"] = sorted({*state["claude"], str(home)})
+                save(state)
+    for path in machine.codex:
+        if path.parent.exists():
+            text = path.read_text() if path.exists() else ""
+            if "[mcp_servers.desktop]" not in text:
+                mode = path.stat().st_mode & 0o777 if path.exists() else 0o600
+                part = path.with_name(path.name + ".t3os")
+                part.write_text(codex_block(text))
+                part.chmod(mode)
+                part.replace(path)
+                state["codex"] = sorted({*state["codex"], str(path)})
+                save(state)
+
+
+def apply(machine: Machine, wanted: dict, source: Path, folder: Path) -> None:
+    if machine.conflicts(wanted):
+        plan(machine, wanted, source)
+        raise Stop("Nothing was changed.")
+    state = machine.state
+    if not state:
+        say("Recording what runs now")
+        state = {"version": VERSION, "files": {}, "claude": [], "codex": [], "before": snapshot()}
+        keys = re.findall(r"^([\w.]+) =", wanted[SYSCTL][0].decode(), re.M)
+        state["before"]["sysctl"] = [re.sub(r"\s*=\s*", "=", line) for line in out("sysctl", *keys).splitlines()]
+        state["before"]["doctor"] = doctor(str(source / "bin/t3os-doctor"))
+        save(state)
+    install(*packages(machine, source), folder)
+
+    say(f"Files: {len(wanted)}")
+    tree = folder / "tree"
+    for path, (data, mode) in wanted.items():
+        target = tree / path[1:]
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+        target.chmod(mode)
+    # Record first, so that `undo` also knows the files of an interrupted run. None: any content is ours.
+    state["files"].update(dict.fromkeys([*wanted, *GENERATED]))
+    save(state)
+    pack = subprocess.run(["tar", "-C", str(tree), "-cf", "-", "-T", "-"], input="\n".join(path[1:] for path in wanted).encode(),
+                          stdout=subprocess.PIPE, check=True)
+    subprocess.run(["sudo", "tar", "-C", "/", "--no-same-owner", "-xpf", "-"], input=pack.stdout, check=True)
+    sudo("find", *{str(Path(path).parent) for path in wanted if "t3os" in path or "/etc/claude-code" in path},
+         "-maxdepth", "0", "-exec", "chmod", "755", "{}", "+")
+
+    say("Agent settings and GPU access")
+    sudo("/usr/local/sbin/t3os-desktop-setup")
+    state["files"] = {path: digest(path) for path in state["files"]}
+    save(state)
+
+    conf = Path.home() / ".config/t3os"
+    conf.mkdir(parents=True, exist_ok=True)
+    if not (conf / "vncpasswd").exists():
+        password = "".join(secrets.choice("abcdefghijkmnopqrstuvwxyz23456789") for _ in range(8))
+        hidden = subprocess.run(["vncpasswd", "-f"], input=password.encode(), stdout=subprocess.PIPE, check=True).stdout
+        for name, data in (("vnc-password", password.encode()), ("vncpasswd", hidden)):
+            with open(os.open(conf / name, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as file:
+                file.write(data)
+    sudo("systemd-tmpfiles", "--create", "/etc/tmpfiles.d/t3os-spaces.conf")
+    sudo("sysctl", "-q", "-p", SYSCTL)
+    run("systemctl", "--user", "daemon-reload")
+    run("systemctl", "--user", "start", *USER_UNITS)
+    if out("t3os-space", "list"):
+        say("Agents use screens now, so the screen services keep their old version until the next restart.")
+    else:
+        run("systemctl", "--user", "restart", *USER_UNITS[1:])
+    connect(machine, state)
+    if not HISTORY.exists():
+        commit = re.search(r"commit=(\w+)", (source / "VERSION").read_text())[1]
+        line = {"time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "kind": "install", "version": VERSION, "stage": "alpha",
+                "commit": commit, "modified": True, "build": None, "by": "t3os-adopt"}
+        with tempfile.NamedTemporaryFile("w") as file:
+            file.write(json.dumps(line) + "\n")
+            file.flush()
+            sudo("install", "-D", "-m", "644", file.name, str(HISTORY))
+    run("sync")
+
+
+def screen_test() -> str:
+    """Opens a page on a new private screen, like an agent does. Returns "" or what went wrong."""
+    server = subprocess.Popen([sys.executable, MCP], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+                              env={**os.environ, "CLAUDE_CODE_SESSION_ID": f"adopt-{os.getpid()}"})
+    try:
+        def call(name: str, **arguments) -> list[dict]:
+            server.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                           "params": {"name": name, "arguments": arguments}}) + "\n")
+            server.stdin.flush()
+            result = json.loads(server.stdout.readline())["result"]
+            if result.get("isError"):
+                raise Stop(result["content"][0]["text"])
+            return result["content"]
+        display = re.search(r"DISPLAY=(:\d+)", call("screen_info")[0]["text"])[1]
+        port = 5810 + int(display[1:])
+        listening = [line.split()[3] for line in out("ss", "-Hltn").splitlines() if line.split()[3].endswith(f":{port}")]
+        if any(not a.startswith(("127.0.0.1", "[::1]")) for a in listening):
+            return f"the screen is open to the network: {listening}"
+        if run("sudo", "-u", "nobody", "xdpyinfo", "-display", display, check=False).returncode == 0:
+            return "other accounts of this machine can use the screen"
+        call("open_url", url="data:text/html,<title>t3os-adopt</title><body style='background:rgb(0,128,0);color:white'>"
+                             "<h1>t3os-adopt works</h1>")
+        picture = Path.home() / ".cache/t3os/adopt-check.png"
+        picture.parent.mkdir(parents=True, exist_ok=True)
+        for _ in range(30):  # a window can have its title before it has a picture
+            call("wait", seconds=1)
+            picture.write_bytes(base64.b64decode(call("screenshot")[0]["data"]))
+            if out("convert", str(picture), "-format", "%[pixel:p{720,600}]", "info:") in ("srgb(0,128,0)", "green"):
+                break
+        else:
+            return f"Chrome did not show a page on the screen in 30 seconds. See {picture}"
+        gl = out("env", f"DISPLAY={display}", "glxinfo", "-B")
+        say(f"  screen {display}: Chrome showed a page. Graphics: {(re.search(r'renderer string: (.*)', gl) or ['', 'unknown'])[1]}")
+        say(f"  picture: {picture}")
+        return ""
+    except (Stop, OSError, ValueError, KeyError, TypeError) as error:
+        return str(error)
+    finally:
+        server.stdin.close()
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            server.wait(15)
+        server.kill()
+
+
+def check(machine: Machine) -> bool:
+    state = machine.state or json.loads((STATE / "state.json").read_text())
+    before, now, bad = state["before"], snapshot(), []
+    say("Before and after")
+    for kind in ("system", "user", "ports", "containers"):
+        gone = sorted(set(before[kind]) - set(now[kind]))
+        say(f"  {kind}: {len(before[kind])} before, {len(gone)} gone")
+        # A timer's own service comes and goes, so name it but look again.
+        for name in gone:
+            flag = [] if kind == "system" else ["--user"]
+            failed = kind in ("system", "user") and out("systemctl", *flag, "is-failed", name) != "failed"
+            say(f"    {name}{' ended normally' if failed else ''}")
+            if not failed:
+                bad.append(f"{kind}: {name} is gone")
+    if before["tailscale"] != now["tailscale"]:
+        bad.append("tailscale serve changed")
+    for path, known in state["files"].items():
+        if not os.path.lexists(path):
+            bad.append(f"{path} is missing")
+        elif known and digest(path) != known:
+            say(f"  {path}: changed since the install")
+    say("Doctor")
+    checks = doctor("/usr/local/bin/t3os-doctor")
+    rank = {"-": 0, "ok": 0, "WARN": 1, "FAIL": 2}
+    for name, result in checks.items():
+        old = before["doctor"].get(name, {"status": "-"})["status"]
+        if rank[result["status"]] > rank[old] and old != "-":
+            bad.append(f"doctor: {name} was {old}, now {result['status']}: {result['detail']}")
+        if result["status"] in ("WARN", "FAIL") or rank[old] > 0:
+            say(f"  {name:<24}{old:>5} -> {result['status']:<5}{result['detail'] if rank[result['status']] else ''}"[:170])
+    say("Agent screen")
+    error = screen_test()
+    if error:
+        bad.append(f"screen: {error}")
+    say("\n" + ("PROBLEMS\n" + "\n".join(f"  {b}" for b in bad) if bad else "OK: t3os works, and nothing that ran before is gone."))
+    return not bad
+
+
+def undo(machine: Machine) -> None:
+    state = machine.state
+    if not state:
+        raise Stop("There is nothing to undo.")
+    for home in state["claude"]:
+        claude_mcp(Path(home), "remove", "--scope", "user", "desktop", check=False)
+    for name in state["codex"]:
+        path = Path(name)
+        if path.exists():
+            path.write_text(path.read_text().replace(codex_block(""), "").rstrip("\n") + "\n")
+    run("systemctl", "--user", "stop", *reversed(USER_UNITS), "t3os-space-*.slice", check=False)
+    kept = []
+    for path, known in state["files"].items():
+        if known and digest(path) not in ("", known):
+            kept.append(path)
+        else:
+            sudo("rm", "-f", path)
+    for part in ("/usr/local/share/t3os", "/usr/local/share/fonts/t3os", "/usr/local/share/themes/t3os", "/usr/local/lib/t3os",
+                 "/etc/xdg/t3os", "/etc/t3os", "/etc/claude-code", "/etc/codex", "/etc/systemd/user/t3os-space-.slice.d"):
+        sudo("find", part, "-depth", "-type", "d", "-empty", "-delete", check=False)
+    sudo("systemctl", "daemon-reload")
+    if state["before"].get("sysctl"):
+        sudo("sysctl", "-q", *state["before"]["sysctl"], check=False)
+    sudo("rm", "-f", str(STATE / "state.json"), str(HISTORY))
+    say("t3os is off this machine. The packages, your groups and ~/.config/t3os stay.")
+    if kept:
+        say("Somebody changed these files after the install, so they stay:\n" + "\n".join(f"  {p}" for p in kept))
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("command", choices=("plan", "apply", "check", "undo"))
+    parser.add_argument("--claude-home", action="append", default=[], metavar="DIR", help="default: ~/.claude")
+    parser.add_argument("--codex-config", action="append", default=[], metavar="FILE", help="default: ~/.codex/config.toml")
+    parser.add_argument("--repos", default="~/Code", metavar="DIR", help="where agents keep repos. Default: ~/Code")
+    args = parser.parse_args()
+    try:
+        machine = Machine(args)
+        if args.command == "undo":
+            undo(machine)
+            return 0
+        if args.command == "check":
+            if not machine.state:
+                raise Stop("t3os-adopt did not run on this machine yet.")
+            return 0 if check(machine) else 1
+        with tempfile.TemporaryDirectory(prefix="t3os-adopt-") as name:
+            folder = Path(name)
+            source = release(folder)
+            wanted = files(source, machine.ubuntu, args.repos)
+            if args.command == "plan":
+                return 0 if plan(machine, wanted, source) else 1
+            apply(machine, wanted, source, folder)
+        return 0 if check(Machine(args)) else 1
+    except Stop as reason:
+        print(f"t3os-adopt: {reason}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
