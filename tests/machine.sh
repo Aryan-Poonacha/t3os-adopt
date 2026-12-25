@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # The whole life of an install on a throwaway Ubuntu machine: apply, check, apply again, undo.
 # It changes the machine, so it runs only in CI.
-set -euo pipefail
+set -Eeuo pipefail
+trap 'echo "::error file=tests/machine.sh,line=$LINENO::$BASH_COMMAND"' ERR
 [[ ${CI:-} == true ]] || { echo "this is for a throwaway machine" >&2; exit 1; }
 cd "$(dirname "$0")/.."
 sudo loginctl enable-linger "$USER"
@@ -16,7 +17,7 @@ claude mcp add --scope user mine -- true >/dev/null
 printf '[Service]\nExecStart=/usr/bin/python3 -m http.server 8123\n[Install]\nWantedBy=default.target\n' >~/.config/systemd/user/mine.service
 systemctl --user enable --now mine.service
 sudo sysctl -q kernel.panic=7
-inventory() { sudo find /etc /usr/local/{bin,sbin,lib,share} -xdev \( -type f -o -type l \) | sort; }
+inventory() { sudo find /etc /usr/local/{bin,sbin,lib,share} -xdev \( -type f -o -type l \) | LC_ALL=C sort; }
 
 export DEBIAN_FRONTEND=noninteractive
 # The image has more accounts. t3os is for one user, so plan must stop, and pass without them.
@@ -27,6 +28,7 @@ for name in $(getent passwd | awk -F: -v me="$(id -u)" '$3 >= 1000 && $3 < 60000
   sudo usermod -s /usr/sbin/nologin "$name"
 done
 ./t3os-adopt plan
+inventory >/tmp/before
 echo "::group::apply"; ./t3os-adopt apply; echo "::endgroup::"
 echo "::group::apply again"; ./t3os-adopt apply; echo "::endgroup::"
 ./t3os-adopt check
@@ -45,8 +47,8 @@ grep -q 'AGENTS.md was edited' /tmp/again
 grep -q -- '- mine' /etc/t3os/AGENTS.md
 sudo rm -r /etc/t3os
 [[ $(sysctl -n kernel.panic) == 7 ]]
-inventory >/tmp/without
-if left=$(grep -iE 't3os|claude-code|/codex' /tmp/without); then echo "left behind: $left" >&2; exit 1; fi
+inventory >/tmp/after
+if left=$(LC_ALL=C comm -13 /tmp/before /tmp/after | grep -iE 't3os|claude|codex'); then echo "::error::left behind: ${left//$'\n'/ }"; exit 1; fi
 diff <(printf 'model = "mine"\n\n[mcp_servers.mine]\ncommand = "true"\n') ~/.codex/config.toml
 ! claude mcp get desktop >/dev/null 2>&1
 claude mcp get mine >/dev/null

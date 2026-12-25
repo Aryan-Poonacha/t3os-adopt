@@ -230,7 +230,9 @@ def keep_higher(line: re.Match) -> str:
 
 
 def digest(path: str) -> str:
-    """Of the content, also through a link. "" if there is no file."""
+    """Of the content, or of the target of a link. "" if there is no file."""
+    if os.path.islink(path):
+        return hashlib.sha256(os.readlink(path).encode()).hexdigest()
     return out("sudo", "sha256sum", path)[:64] if os.path.lexists(path) else ""
 
 
