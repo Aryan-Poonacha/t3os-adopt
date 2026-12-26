@@ -14,7 +14,9 @@ class Files(unittest.TestCase):
         cls.tmp = tempfile.TemporaryDirectory()
         cls.addClassCleanup(cls.tmp.cleanup)
         source = adopt.release(pathlib.Path(cls.tmp.name))
-        cls.sets = {u: adopt.files(source, u, "~/Code") for u in ("24.04", "26.04")}
+        cls.few = {u: adopt.files(source, u, "~/Code", {"tools", "updates"}) for u in ("24.04", "26.04")}
+        cls.all = {u: adopt.files(source, u, "~/Code", set(adopt.CHOICES), "- A fact.") for u in ("24.04", "26.04")}
+        cls.sets = {**{f"{u} few": w for u, w in cls.few.items()}, **{f"{u} all": w for u, w in cls.all.items()}}
 
     def test_scripts_parse(self):
         for wanted in self.sets.values():
@@ -27,14 +29,42 @@ class Files(unittest.TestCase):
                     self.assertEqual(done.returncode, 0, (path, done.stderr))
 
     def test_screens_stay_private(self):
-        for wanted in self.sets.values():
-            self.assertNotIn(b'["tailscale", "serve"', wanted["/usr/local/bin/t3os-space"][0])
+        for name, wanted in self.sets.items():
             self.assertIn(b"-localhost", wanted["/etc/systemd/user/t3os-display.service"][0])
+            space = importlib.util.module_from_spec(importlib.util.spec_from_loader("space", None))
+            exec(compile(wanted["/usr/local/bin/t3os-space"][0], "t3os-space", "exec"), space.__dict__)
+            calls = []
+            space.tailscale_serve = lambda *args: calls.append(args) or '{"TCP": {}}'
+            spaces = space.Spaces()
+            spaces.shared.add(1)
+            spaces.share()
+            self.assertEqual(bool(calls), name.endswith("all"), name)
 
     def test_nothing_that_can_erase_or_cut_off(self):
         for wanted in self.sets.values():
-            for word in ("netplan", "sshd", "firstboot", "storage", "preferences.d", "sources.list", "sudoers", "watchdog", "sleep.conf", "firewall", "bin/google-chrome"):
+            for word in ("netplan", "sshd", "firstboot", "storage", "preferences.d", "sources.list", "net-watchdog", "gai.conf"):
                 self.assertFalse([p for p in wanted if word in p], word)
+        for wanted in self.few.values():
+            for word in ("sudoers", "watchdog", "sleep.conf", "firewall", "cpu-performance", "NetworkManager"):
+                self.assertFalse([p for p in wanted if word in p], word)
+            self.assertNotIn(b"Watchdog", wanted["/etc/systemd/system.conf.d/90-t3os.conf"][0])
+            self.assertNotIn(b"panic_on_oops", wanted["/etc/sysctl.d/90-t3os.conf"][0])
+
+    def test_notes_and_update_go_through_this_tool(self):
+        self.assertTrue(self.all["24.04"]["/etc/t3os/AGENTS.md"][0].endswith(b"\n- A fact.\n"))
+        with tempfile.TemporaryDirectory() as folder:
+            command = pathlib.Path(folder, "t3os")
+            command.write_bytes(self.few["24.04"]["/usr/local/bin/t3os"][0])
+            shown = subprocess.run([sys.executable, str(command), "update"], capture_output=True, text=True).stdout
+        self.assertIn("t3os-adopt apply", shown)
+        self.assertNotIn("git diff", shown)
+
+    def test_chrome_wrapper_leaves_the_desktop_alone(self):
+        script = self.few["24.04"]["/usr/local/bin/google-chrome"][0].decode().replace("exec /usr/bin/google-chrome-stable", "echo")
+        for display, there in ((":0", False), (":1", False), (":99", True), (":101", True)):
+            shown = subprocess.run(["sh", "-c", script, "sh", "https://t3os.dev"], capture_output=True, text=True,
+                                   env={"DISPLAY": display, "HOME": "/nowhere", "PATH": "/usr/bin:/bin"}).stdout
+            self.assertEqual("--start-maximized" in shown, there, display)
 
     def test_only_the_owner_can_use_a_screen(self):
         for wanted in self.sets.values():
@@ -48,9 +78,9 @@ class Files(unittest.TestCase):
         self.assertEqual(lines, {"fs.a": "", "kernel.panic": "kernel.panic = 10\n"})
 
     def test_hook_moves_apps_off_the_desktop(self):
-        hook = self.sets["24.04"]["/usr/local/lib/t3os/agent-shell.sh"][0].decode()
+        hook = self.few["24.04"]["/usr/local/lib/t3os/agent-shell.sh"][0].decode()
         with tempfile.TemporaryDirectory() as folder:
-            hook = hook.replace("/tmp/t3os-spaces/by-key", folder).replace("-S /tmp/.X11-unix/X${_t3os_display#:}", "1 == 1")
+            hook = hook.replace("/tmp/t3os-spaces/by-key", folder).replace("/tmp/t3os-spaces", folder).replace("-S /tmp/.X11-unix/X${_t3os_display#:}", "1 == 1")
             pathlib.Path(folder, "mine").write_text(":101\n")
             for key, before, after in (("mine", ":0", ":101"), ("mine", "", ":101"), ("mine", ":0.0", ":101"),
                                        ("mine", "host:10.0", "host:10.0"), ("other", ":0", ":0")):

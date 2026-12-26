@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# The whole life of an install on a throwaway Ubuntu machine: apply, check, apply again, undo.
+# The whole life of an install on a throwaway Ubuntu machine: the first release of this tool, an update to
+# this one, every choice on and off again, an edit of the owner, undo.
 # It changes the machine, so it runs only in CI.
 set -Eeuo pipefail
 trap 'echo "::error file=tests/machine.sh,line=$LINENO::$BASH_COMMAND"' ERR
@@ -29,9 +30,30 @@ for name in $(getent passwd | awk -F: -v me="$(id -u)" '$3 >= 1000 && $3 < 60000
 done
 ./t3os-adopt plan
 inventory >/tmp/before
-echo "::group::apply"; ./t3os-adopt apply; echo "::endgroup::"
-echo "::group::apply again"; ./t3os-adopt apply; echo "::endgroup::"
-./t3os-adopt check
+step() { echo "::group::$*"; "$@"; echo "::endgroup::"; }
+git show ad8ca82:t3os-adopt >/tmp/first && chmod +x /tmp/first
+step /tmp/first apply
+if ./t3os-adopt check >/dev/null 2>&1; then echo "check accepts an old version" >&2; exit 1; fi
+step ./t3os-adopt apply
+[[ $(wc -l </var/lib/t3os/history.jsonl) == 2 ]]
+t3os info | tee /dev/stderr | grep -q '0.0.6'
+t3os update | grep -q 't3os-adopt apply' || [[ $(t3os update) == *"0.0.6"* ]]
+grep -q 'def listens' /usr/local/bin/t3os-space
+export PATH=$HOME/.local/bin:$PATH
+for tool in delta lazygit tig just tokei cloc yt-dlp go; do command -v "$tool" >/dev/null; done
+
+# Every choice that works here (there is no tailnet), and back. A choice stays for later runs.
+step ./t3os-adopt apply --with all --without tailnet
+[[ $(systemctl is-enabled suspend.target) == masked ]]
+sudo nft list table inet t3os | grep -q reject
+[[ $(sysctl -n kernel.panic_on_oops) == 1 ]]
+sudo visudo -c >/dev/null
+step ./t3os-adopt apply
+[[ $(systemctl is-enabled suspend.target) == masked ]]
+step ./t3os-adopt apply --without always-on --without firewall --without watchdog --without sudo
+[[ $(systemctl is-enabled suspend.target) != masked ]]
+if sudo nft list table inet t3os 2>/dev/null; then echo "the firewall stays" >&2; exit 1; fi
+[[ ! -e /etc/sudoers.d/90-t3os && $(wc -l </var/lib/t3os/history.jsonl) == 2 ]]
 t3os info
 curl -fsS localhost:8123 >/dev/null
 grep -q 'model = "mine"' ~/.codex/config.toml
@@ -48,9 +70,10 @@ grep -q -- '- mine' /etc/t3os/AGENTS.md
 sudo rm -r /etc/t3os
 [[ $(sysctl -n kernel.panic) == 7 ]]
 inventory >/tmp/after
-if left=$(LC_ALL=C comm -13 /tmp/before /tmp/after | grep -iE 't3os|claude|codex'); then echo "::error::left behind: ${left//$'\n'/ }"; exit 1; fi
+if left=$(LC_ALL=C comm -13 /tmp/before /tmp/after | grep -iE 't3os|claude|codex|\.target$|tmp\.mount|watchdog|performance'); then echo "::error::left behind: ${left//$'\n'/ }"; exit 1; fi
 diff <(printf 'model = "mine"\n\n[mcp_servers.mine]\ncommand = "true"\n') ~/.codex/config.toml
 ! claude mcp get desktop >/dev/null 2>&1
 claude mcp get mine >/dev/null
+! grep -q 't3os-adopt$' ~/.bashrc
 curl -fsS localhost:8123 >/dev/null
-echo "OK: applied twice, checked, and undone"
+echo "OK: installed, updated, changed, checked, and undone"
