@@ -53,7 +53,11 @@ class Files(unittest.TestCase):
         self.assertTrue(self.all["24.04"]["/etc/t3os/AGENTS.md"][0].endswith(b"\n- A fact.\n"))
         with tempfile.TemporaryDirectory() as folder:
             command = pathlib.Path(folder, "t3os")
-            command.write_bytes(self.few["24.04"]["/usr/local/bin/t3os"][0])
+            history = pathlib.Path(folder, "history.jsonl")  # of an old install, whatever this machine runs
+            history.write_text('{"kind": "install", "version": "0.0.4", "stage": "alpha", "commit": "dcbf156"}\n')
+            code = self.few["24.04"]["/usr/local/bin/t3os"][0]
+            self.assertEqual(code.count(b"/var/lib/t3os/history.jsonl"), 1)
+            command.write_bytes(code.replace(b"/var/lib/t3os/history.jsonl", str(history).encode()))
             shown = subprocess.run([sys.executable, str(command), "update"], capture_output=True, text=True).stdout
         self.assertIn("t3os-adopt apply", shown)
         self.assertNotIn("git diff", shown)
