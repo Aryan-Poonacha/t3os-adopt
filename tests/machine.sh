@@ -3,7 +3,7 @@
 # this one, every choice on and off again, an edit of the owner, undo.
 # It changes the machine, so it runs only in CI.
 set -Eeuo pipefail
-trap 'echo "::error file=tests/machine.sh,line=$LINENO::$BASH_COMMAND"' ERR
+trap 'echo "::error file=tests/machine.sh,line=$LINENO::$BASH_COMMAND" >&2' ERR
 [[ ${CI:-} == true ]] || { echo "this is for a throwaway machine" >&2; exit 1; }
 cd "$(dirname "$0")/.."
 sudo loginctl enable-linger "$USER"
@@ -30,6 +30,7 @@ for name in $(getent passwd | awk -F: -v me="$(id -u)" '$3 >= 1000 && $3 < 60000
 done
 ./t3os-adopt plan
 inventory >/tmp/before
+suspend() { systemctl is-enabled suspend.target || true; }  # it fails when the answer is "masked"
 step() { echo "::group::$*"; "$@"; echo "::endgroup::"; }
 git show ad8ca82:t3os-adopt >/tmp/first && chmod +x /tmp/first
 step /tmp/first apply
@@ -44,14 +45,14 @@ for tool in delta lazygit tig just tokei cloc yt-dlp go; do command -v "$tool" >
 
 # Every choice that works here (there is no tailnet), and back. A choice stays for later runs.
 step ./t3os-adopt apply --with all --without tailnet
-[[ $(systemctl is-enabled suspend.target) == masked ]]
-sudo nft list table inet t3os | grep -q reject
+[[ $(suspend) == masked ]]
+sudo nft list table inet t3os | grep reject >/dev/null
 [[ $(sysctl -n kernel.panic_on_oops) == 1 ]]
 sudo visudo -c >/dev/null
 step ./t3os-adopt apply
-[[ $(systemctl is-enabled suspend.target) == masked ]]
+[[ $(suspend) == masked ]]
 step ./t3os-adopt apply --without always-on --without firewall --without watchdog --without sudo
-[[ $(systemctl is-enabled suspend.target) != masked ]]
+[[ $(suspend) != masked ]]
 if sudo nft list table inet t3os 2>/dev/null; then echo "the firewall stays" >&2; exit 1; fi
 [[ ! -e /etc/sudoers.d/90-t3os && $(wc -l </var/lib/t3os/history.jsonl) == 2 ]]
 t3os info
