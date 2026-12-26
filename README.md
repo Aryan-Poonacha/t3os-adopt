@@ -42,7 +42,8 @@ Move this machine to t3os in place. Clone https://github.com/Aryan-Poonacha/t3os
   your own facts.
 - **`t3os doctor`, `info`, `guide` and `update`.**
 - **Higher limits** for open files and file watchers. If `/tmp` is in memory, it moves to the disk. If `ssh machine command`
-  does not find the tools in your home folder, a line in `~/.bashrc` repairs that.
+  does not find the tools in your home folder, a line in `~/.bashrc` repairs that. Your user services keep running after you
+  log out.
 
 ## Your choices
 

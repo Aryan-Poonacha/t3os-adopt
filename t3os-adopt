@@ -50,8 +50,8 @@ HISTORY = Path("/var/lib/t3os/history.jsonl")
 MCP = "/usr/local/lib/t3os/desktop_mcp.py"
 USER_UNITS = ["t3os-display.service", "t3os-wm.service", "t3os-panel.service", "t3os-spaced.service"]
 
-# The limit of open files, for services, user services and logins.
-LIMITS = ["etc/systemd/system.conf.d/90-t3os.conf", "etc/systemd/user.conf.d/90-t3os.conf", "etc/security/limits.d/90-t3os.conf"]
+# The limit of open files, for your services and logins.
+LIMITS = ["etc/systemd/user.conf.d/90-t3os.conf", "etc/security/limits.d/90-t3os.conf"]
 UPDATER = ["usr/local/bin/t3os-update-agents", "etc/systemd/user/t3os-update-agents.service", "etc/systemd/user/t3os-update-agents.timer"]
 WIFI = "etc/networkd-dispatcher/routable.d/50-t3os-wifi-powersave"
 SLEEP = ["sleep.target", "suspend.target", "hibernate.target", "hybrid-sleep.target", "suspend-then-hibernate.target"]
@@ -71,6 +71,8 @@ PARTS = {
         "etc/sysctl.d/90-t3os.conf", *LIMITS],
     "t3os info, guide, update and doctor": [
         "usr/local/bin/t3os", "usr/local/lib/t3os/release", "etc/update-motd.d/01-t3os"],
+    "a message at the login when the kernel crashed before, or a network card has no driver": [
+        "usr/local/sbin/t3os-kernel-check", "etc/systemd/system/t3os-kernel-check.service"],
 }
 
 # Parts of t3os that fit one machine and not another. `defaults` looks at the machine, and --with and --without decide.
@@ -83,7 +85,7 @@ CHOICES = {
         "etc/systemd/system/cpu-performance.service", "etc/tmpfiles.d/90-t3os-battery.conf",
         "etc/modprobe.d/90-t3os-mt7925.conf", WIFI]),
     "watchdog": ("a restart when the kernel has an error or the system hangs for 30 seconds, from the next restart", [
-        "etc/systemd/system/hw-watchdog-load.service"]),
+        "etc/systemd/system/hw-watchdog-load.service", "etc/systemd/system.conf.d/90-t3os.conf"]),
     "firewall": ("the internet reaches only SSH and Tailscale. Your own network and the tailnet reach every port", [
         "etc/t3os/firewall.nft", "etc/systemd/system/t3os-firewall.service"]),
     "tailnet": ("agent screens on your tailnet, to watch from another device", []),
@@ -130,7 +132,7 @@ def edits(ubuntu: str, folder: str, on: set[str]) -> dict[str, list[tuple[str, s
              "            subprocess.run([\"xhost\", rule], env={**os.environ, \"DISPLAY\": display(n)}, check=True, capture_output=True)\n"
              "        threading.Thread(target=keep_awake, args=(port(n),), daemon=True).start()\n"),
             ("import os\nimport re\n", "import os\nimport pwd\nimport re\n"),
-            ("MAX = 40\n", f"MAX = {max(2, memory() // 3)}\n")],
+            ("MAX = 40\n", f"MAX = {max(4, memory() // 2)}\n")],
         "etc/systemd/user/t3os-wm.service": [
             ("ExecStart=/usr/bin/openbox", ONLY_ME + "ExecStart=/usr/bin/openbox")],
         # It is also first in the PATH of your own desktop. Leave Chrome alone there.
@@ -161,9 +163,6 @@ def edits(ubuntu: str, folder: str, on: set[str]) -> dict[str, list[tuple[str, s
         "etc/sysctl.d/90-t3os.conf": [] if "watchdog" in on else [
             ("# Reboot 10 s after a kernel panic or oops instead of hanging.", "# Reboot 10 s after a kernel panic instead of hanging."),
             ("kernel.panic_on_oops = 1\n", "")],
-        LIMITS[0]: [] if "watchdog" in on else [
-            ("# Reboot the box if PID 1 hangs for 30 s. Needs hw-watchdog-load.service.\n", ""),
-            ("RuntimeWatchdogSec=30s\nRebootWatchdogSec=2min\n", "")],
         # Desktops have a service that sets the CPU speed too. This one has the last word.
         "etc/systemd/system/cpu-performance.service": [
             ("ConditionPathExists=", "After=power-profiles-daemon.service tuned.service\nConditionPathExists=")],
@@ -373,6 +372,8 @@ class Machine:
             raise Stop("This needs Ubuntu 24.04 or 26.04 on an Intel or AMD processor.")
         if os.getuid() == 0:
             raise Stop("Run this as your normal user, not as root.")
+        if not sys.stdin.isatty() and run("sudo", "-n", "true", check=False).returncode:
+            raise Stop("sudo asks for a password here, so your user must run this in a terminal.")
         self.state = json.loads((STATE / "state.json").read_text()) if (STATE / "state.json").exists() else None
         saved = self.state.get("options", {}) if self.state else {}
         self.options = {
@@ -483,6 +484,10 @@ def steps(name: str) -> list[tuple[str, str]]:
         ports = "$(tailscale serve status --json | grep -oE 'localhost:59[0-9][0-9]' | cut -d: -f2 | sort -u)"
         return [('sudo tailscale set --operator="$USER" && tailscale serve --bg --tcp 5999 tcp://localhost:5999',
                  f'for port in {ports}; do tailscale serve --tcp="$port" off; done')]
+    if name == "kernel":
+        return [("sudo systemctl enable --now t3os-kernel-check.service", "sudo systemctl disable t3os-kernel-check.service")]
+    if name == "linger" and "yes" not in out("loginctl", "show-user", getpass.getuser(), "-p", "Linger"):
+        return [('sudo loginctl enable-linger "$USER"', 'sudo loginctl disable-linger "$USER"')]
     if name == "tmp" and out("findmnt", "-no", "FSTYPE", "/tmp") == "tmpfs":
         return [("sudo systemctl mask tmp.mount", "sudo systemctl unmask tmp.mount")]
     if name == "path" and hidden_tools():
@@ -605,7 +610,10 @@ def claude_mcp(home: Path, *args: str, check: bool = True) -> subprocess.Complet
 def connect(machine: Machine, state: dict) -> None:
     for home in machine.claude:
         if home.exists() and shutil.which("claude"):
-            if claude_mcp(home, "get", "desktop", check=False).returncode:
+            there = claude_mcp(home, "get", "desktop", check=False)
+            if not there.returncode and MCP not in there.stdout:
+                say(f"  {home} has another MCP server with the name desktop, so agents there get no screen")
+            if there.returncode:
                 claude_mcp(home, "add", "--scope", "user", "desktop", "--", "/usr/bin/python3", MCP)
                 state["claude"] = sorted({*state["claude"], str(home)})
                 save(state)
@@ -694,7 +702,7 @@ def apply(machine: Machine, wanted: dict, source: Path, folder: Path) -> None:
     if "tools" in machine.on:
         say("Command-line tools")
         dev_tools(source, folder)
-    for name in [*sorted(machine.on), "tmp", "path"]:
+    for name in ["kernel", "linger", *sorted(machine.on), "tmp", "path"]:
         turn_on(name, state)
     if state["back"].keys() & {"watchdog", "tmp"} or was != VERSION:
         pending.append("restart the PC when it fits, for the open-file limit, new groups and what your choices name")

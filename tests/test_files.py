@@ -45,9 +45,8 @@ class Files(unittest.TestCase):
             for word in ("netplan", "sshd", "firstboot", "storage", "preferences.d", "sources.list", "net-watchdog", "gai.conf"):
                 self.assertFalse([p for p in wanted if word in p], word)
         for wanted in self.few.values():
-            for word in ("sudoers", "watchdog", "sleep.conf", "firewall", "cpu-performance", "NetworkManager"):
+            for word in ("sudoers", "watchdog", "system.conf.d", "sleep.conf", "firewall", "cpu-performance", "NetworkManager"):
                 self.assertFalse([p for p in wanted if word in p], word)
-            self.assertNotIn(b"Watchdog", wanted["/etc/systemd/system.conf.d/90-t3os.conf"][0])
             self.assertNotIn(b"panic_on_oops", wanted["/etc/sysctl.d/90-t3os.conf"][0])
 
     def test_notes_and_update_go_through_this_tool(self):
