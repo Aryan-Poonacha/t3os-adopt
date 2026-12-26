@@ -4,7 +4,7 @@ Turn the Ubuntu machine that already runs your agents into a [t3os](https://t3os
 without erasing it.
 
 The t3os installer erases the disk. If your machine has T3 Code threads, logins, repos and services on it,
-you do not want that. `t3os-adopt` adds the parts of t3os that agents use to the Ubuntu you have.
+you do not want that. `t3os-adopt` adds t3os 0.0.6 to the Ubuntu you have.
 
 > [!WARNING]
 > Not made by the t3os team, and t3os itself is an early alpha. Agents on the machine get its settings for all
@@ -18,7 +18,7 @@ You need Ubuntu 24.04 or 26.04 on an Intel or AMD PC that only you use, `sudo`, 
 ```sh
 git clone https://github.com/Aryan-Poonacha/t3os-adopt && cd t3os-adopt
 ./t3os-adopt plan     # what changes, what stays, and why. Changes nothing
-./t3os-adopt apply    # installs, then checks. No restart
+./t3os-adopt apply    # installs, then checks. Nothing restarts but its own screens
 ./t3os-adopt undo     # takes it off again
 ```
 
@@ -38,52 +38,73 @@ Move this machine to t3os in place. Clone https://github.com/Aryan-Poonacha/t3os
 - **A private screen for each agent.** Agents open Chrome or your app, click, type and take screenshots, and do not
   get in the way of each other or of your own desktop.
 - **Working browser sandboxes** for Chrome, Electron and Playwright, without `--no-sandbox`.
-- **Agents that know the machine.** Claude Code and Codex read a short note about it at each start.
+- **Agents that know the machine.** Claude Code and Codex read a short note about it at each start. `--notes FILE` adds
+  your own facts.
 - **`t3os doctor`, `info`, `guide` and `update`.**
-- **The usual tools:** `rg`, `fd`, `ffmpeg`, `hyperfine` and so on, if they are missing.
+- **Higher limits** for open files and file watchers. If `/tmp` is in memory, it moves to the disk. If `ssh machine command`
+  does not find the tools in your home folder, a line in `~/.bashrc` repairs that.
 
-## What stays
+## Your choices
 
-Your disks, files, logins, T3 Code threads, services, kernel, network, SSH, snaps, power settings and desktop. `plan` says
-why for each. `apply` stops before it changes anything if a file that it needs exists already, or if you edited one after the
-install.
+Some parts of t3os are right for a spare PC and wrong for a laptop or a server with other work. `apply` looks at the machine
+and picks a default. `--with NAME` and `--without NAME` change it, and the choice stays for later runs.
+`--with all` comes closest to stock t3os.
 
-The check compares the machine with a record from before the install: services, ports, containers, Tailscale shares and all
-checks of the t3os doctor. Then it opens a page in Chrome on a new agent screen and takes a picture.
+| Name | What it does | Default |
+|---|---|---|
+| `tools` | delta, lazygit, tig, just, tokei, cloc, yt-dlp, Go and Rust, if missing. Node, Bun and pnpm only if you have no Node | on |
+| `updates` | Chrome, the GitHub CLI and Tailscale each day. Claude Code and Codex each hour, unless you pinned or wrapped them. An agent tells you about a new t3os | on |
+| `always-on` | Never sleeps, full CPU speed, no Wi-Fi power saving, charging stops at 80% | on without a battery |
+| `watchdog` | Restarts after a kernel error, or if the system hangs for 30 seconds | off: a false alarm restarts your other work |
+| `firewall` | The internet reaches only SSH and Tailscale | off: it closes ports that you may serve |
+| `tailnet` | Shares the agent screens on your tailnet, to watch from another device | off: one password of 8 characters opens them all |
+| `sudo` | `sudo` without a password | off, but agents get stuck without it |
 
-## What is different from stock t3os
+## What never changes
+
+| Part of stock t3os | Why it is not here |
+|---|---|
+| Disk layout | It erases the disk |
+| Linux 7.3 | It comes from another Ubuntu release, and NVIDIA has no driver for it |
+| Network, hostname, clock, network watchdog | Yours work. The watchdog runs `netplan apply`, which can cut off a network that it did not set up |
+| SSH settings and host keys | Your other devices trust the keys, and turning passwords off can lock you out |
+| No snap, dark theme | Your own apps need the one and would get the other |
+| T3 Code, Claude Code, Codex and OpenCode installers | You have the ones that you want |
+
+These work differently here:
 
 | Stock t3os | Here | Why |
 |---|---|---|
-| Shares each agent screen on your tailnet, with one password of 8 characters | Only on the machine. To watch, `ssh -L 5911:localhost:5911 <machine>` and open `vnc://localhost:5911` | Other people can be on your tailnet |
-| Uses the first graphics card | The first one that is not NVIDIA | Xvnc cannot use NVIDIA's driver, and then everything is slow |
+| The first graphics card | The first one that is not NVIDIA | Xvnc cannot use NVIDIA's driver, and then everything is slow |
 | TigerVNC from Ubuntu 26.04 | On 24.04, TigerVNC 1.16.2 from its makers | The one of 24.04 is too old to use the graphics card |
 | Every account on the machine can use the screens | Only you | An X server without rules lets in all local programs |
 | 40 screens, 6 GB each | Fits your memory | Two screens could fill a small PC |
-| Restarts on a kernel oops, or if systemd hangs | Restarts on a kernel panic only | A false alarm is a restart loop on a machine with other work |
-| Firewall on | Not installed | It would close ports that you may serve |
-| Linux 7.3 | Your kernel | NVIDIA has no driver for 7.3 |
+| An agent uses the display that it inherits | Its own screen, not your desktop | You may start agents from a desktop |
 
 On 24.04, TigerVNC does not come from Ubuntu, so `apt upgrade` does not update it. It listens only on the machine itself.
 
 ## Later
 
-- **`undo`** removes its files and settings. Packages, Chrome, the groups `render`, `video` and `kvm`, and `~/.config/t3os`
-  stay. It leaves a file that you edited, and names it.
+- **A new t3os:** `git pull`, then `./t3os-adopt apply`. `t3os update` says the same to your agent. Do not follow the update
+  steps of t3os itself, because they would replace the files that this tool changed. If agents have screens open, those keep
+  the old version until you restart the screen service, and `apply` says how.
+- **To watch a screen** from another device, `ssh -L 5911:localhost:5911 <machine>` and open `vnc://localhost:5911`. The
+  password is in `~/.config/t3os/vnc-password` on the machine. On its own display, `t3os-space view 1` needs none.
+- **The browser on an agent screen** starts signed out, as on stock t3os. Extensions that a Chrome policy installs work there.
+- **`undo`** takes back its files, settings and choices. Packages, Chrome, the command-line tools, the groups `render`, `video`
+  and `kvm`, and `~/.config/t3os` stay. It leaves a file that you edited, and names it.
 - **`xvfb-run`** needs `-a` now, because the main screen is `:99`.
-- **Updates:** `t3os update` gives your agent the notes for a new t3os release. A file of 0.0.4 that is not here counts as
-  your choice, so it stays away. Files that are new in a release, such as another firewall, do not. Have your agent ask first. Updating Ubuntu is separate. Before you go from 24.04 to 26.04, know that its GNOME
-  desktop has no X.org session.
-- **The password of the screens** is in `~/.config/t3os/vnc-password` on the machine. On its own display, `t3os-space view 1`
-  shows a screen without it.
 - **Agents with another home folder:** add `--claude-home DIR` or `--codex-config FILE`, once for each.
+- **From 24.04 to 26.04** is separate. Its GNOME desktop has no X.org session.
 
 ## Tests
 
-`python3 tests/test_files.py` checks the edited files. CI runs `tests/machine.sh` on fresh Ubuntu 24.04 and 26.04
-machines: install, check, install again, refuse to overwrite an edit, undo, and look for leftovers in `/etc` and `/usr/local`.
+`apply` compares the machine with a record from right before it: services, ports, containers, Tailscale shares and the checks of
+the t3os doctor. Then it opens a page in Chrome on a new agent screen and takes a picture.
 
-It also runs on one real machine, the one that it was written for: a busy Ubuntu 24.04 laptop with AMD and NVIDIA graphics. Its 116
-system services, 90 user services, 16 ports and 4 containers were all still there after the install.
+`python3 tests/test_files.py` checks the edited files. CI runs `tests/machine.sh` on fresh Ubuntu 24.04 and 26.04
+machines: install the first release of this tool, update to this one, turn every choice on and off, refuse to overwrite an
+edit, undo, and look for leftovers. The `tailnet` choice is not in that test. The tool also runs on a busy Ubuntu 24.04 laptop
+with AMD and NVIDIA graphics.
 
 [MIT](LICENSE). The files that it installs come from t3os, also MIT.
