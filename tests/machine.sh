@@ -48,8 +48,9 @@ step ./t3os-adopt apply --with all --without tailnet
 [[ $(suspend) == masked ]]
 sudo nft list table inet t3os | grep reject >/dev/null
 [[ $(sysctl -n kernel.panic_on_oops) == 1 ]]
-sudo visudo -c >/dev/null
-step ./t3os-adopt apply
+sudo visudo -cf /etc/sudoers.d/90-t3os >/dev/null
+step ./t3os-adopt apply | tee /tmp/repeat
+if grep '^Packages:' /tmp/repeat; then echo "a repeat installs packages again" >&2; exit 1; fi
 [[ $(suspend) == masked ]]
 step ./t3os-adopt apply --without always-on --without firewall --without watchdog --without sudo
 [[ $(suspend) != masked ]]
@@ -73,8 +74,8 @@ sudo rm -r /etc/t3os
 inventory >/tmp/after
 if left=$(LC_ALL=C comm -13 /tmp/before /tmp/after | grep -iE 't3os|claude|codex|\.target$|tmp\.mount|watchdog|performance'); then echo "::error::left behind: ${left//$'\n'/ }"; exit 1; fi
 diff <(printf 'model = "mine"\n\n[mcp_servers.mine]\ncommand = "true"\n') ~/.codex/config.toml
-! claude mcp get desktop >/dev/null 2>&1
+if claude mcp get desktop >/dev/null 2>&1; then echo "the desktop server stays" >&2; exit 1; fi
 claude mcp get mine >/dev/null
-! grep -q 't3os-adopt$' ~/.bashrc
+if grep 't3os-adopt$' ~/.bashrc; then echo "the line in .bashrc stays" >&2; exit 1; fi
 curl -fsS localhost:8123 >/dev/null
 echo "OK: installed, updated, changed, checked, and undone"
