@@ -91,7 +91,10 @@ On 24.04, TigerVNC does not come from Ubuntu, so `apt upgrade` does not update i
   the old version until you restart the screen service, and `apply` says how.
 - **To watch a screen** from another device, `ssh -L 5911:localhost:5911 <machine>` and open `vnc://localhost:5911`. The
   password is in `~/.config/t3os/vnc-password` on the machine. On its own display, `t3os-space view 1` needs none.
-- **The browser on an agent screen** starts signed out, as on stock t3os. Extensions that a Chrome policy installs work there.
+- **The browser on an agent screen** starts signed out, as on stock t3os. Extensions that a Chrome policy installs work there,
+  but their welcome tabs can cover the first page: `ctrl+1` goes back to it. 1Password signs in through its desktop app if you link
+  `~/.config/google-chrome/NativeMessagingHosts/com.1password.1password.json` into `/etc/opt/chrome/native-messaging-hosts/`.
+  Every agent with a screen can then use your unlocked vault.
 - **`undo`** takes back its files, settings and choices. Packages, Chrome, the command-line tools, the groups `render`, `video`
   and `kvm`, and `~/.config/t3os` stay. It leaves a file that you edited, and names it.
 - **`xvfb-run`** needs `-a` now, because the main screen is `:99`.
